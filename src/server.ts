@@ -337,11 +337,8 @@ async function exchangeCodeForToken(request: Request, env: Env & { GITHUB_CLIENT
   };
 
   if (!response.ok || !payload.access_token) {
-    const message =
-      payload.error_description ??
-      payload.error ??
-      "GitHub token exchange failed";
-    throw new Error("GitHub token exchange failed", {cause: message});
+    
+    throw new Error(["incorrect_client_credentials","redirect_uri_mismatch","bad_verification_code","unverified_user_email","unsupported_grant_type","invalid_grant"].includes(payload.error ?? "") ? payload.error : "token_exchange_http_" + response.status);
   }
 
   return payload.access_token;
@@ -441,7 +438,7 @@ export async function handleGitHubCallback(request: Request, env: Env & { GITHUB
   }
 
   let token: string;
-  try { token = await exchangeCodeForToken(request, env, code); } catch { return new Response("GitHub recusou a troca do código. Confira Client ID, Client Secret e Redirect URI.", {status:502,headers}); }
+  try { token = await exchangeCodeForToken(request, env, code); } catch (error) { const code = error instanceof Error ? error.message : ""; const safe = /^(incorrect_client_credentials|redirect_uri_mismatch|bad_verification_code|unverified_user_email|unsupported_grant_type|invalid_grant|token_exchange_http_[0-9]{3})$/.test(code) ? code : "network_or_response_error"; return new Response("GitHub OAuth: " + safe, {status:502,headers}); }
   const user = await fetchGitHubUser(token);
 
   if (!user || user.id !== 367860926) {
