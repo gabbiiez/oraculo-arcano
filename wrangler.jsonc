@@ -31,5 +31,11 @@
       "tag": "v1"
     }
   ],
-  "preview_urls": false
+  "preview_urls": false,
+  "observability": {
+    "logs": {
+      "enabled": true,
+      "invocation_logs": false
+    }
+  }
 }
