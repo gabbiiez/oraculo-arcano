@@ -341,7 +341,7 @@ async function exchangeCodeForToken(request: Request, env: Env & { GITHUB_CLIENT
       payload.error_description ??
       payload.error ??
       "GitHub token exchange failed";
-    throw new Error(message);
+    throw new Error("GitHub token exchange failed", {cause: message});
   }
 
   return payload.access_token;
@@ -440,7 +440,8 @@ export async function handleGitHubCallback(request: Request, env: Env & { GITHUB
     });
   }
 
-  const token = await exchangeCodeForToken(request, env, code);
+  let token: string;
+  try { token = await exchangeCodeForToken(request, env, code); } catch { return new Response("GitHub recusou a troca do código. Confira Client ID, Client Secret e Redirect URI.", {status:502,headers}); }
   const user = await fetchGitHubUser(token);
 
   if (!user || user.id !== 367860926) {
@@ -484,6 +485,6 @@ export default {
    if (url.pathname === "/auth/logout" && request.method === "POST") return handleLogout(request);
    if (url.pathname === "/auth/me") return Response.json(user, {headers:{"Cache-Control":"no-store"}});
    return new Response("Oráculo protegido. Integração em preparação.", {headers:{"Cache-Control":"no-store"}});
-  } catch { return new Response("Falha de autenticação", {status:503,headers:{"Cache-Control":"no-store"}}); }
+  } catch (error) { const stage = url.pathname === "/auth/login" ? "inicio" : url.pathname === "/auth/callback" ? "callback" : "sessao"; const kind = error instanceof Error ? error.name : "Unknown"; console.error("OAuth failure", stage, kind); return new Response("Falha de autenticação: " + stage + " (" + kind + ")", {status:503,headers:{"Cache-Control":"no-store"}}); }
  }
 } satisfies ExportedHandler<Env>;
