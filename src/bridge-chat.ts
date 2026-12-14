@@ -4,8 +4,8 @@
 // Autenticação independente do OAuth do GitHub: segredo compartilhado,
 // comparado em tempo constante sobre o SHA-256 do cabeçalho Authorization,
 // exatamente como já acontece em /api/bridge/check.
-import { createWorkersAI } from "workers-ai-provider";
-import { streamText } from "ai";
+import type { createWorkersAI } from "workers-ai-provider";
+
 
 type WorkersAIBinding = Parameters<typeof createWorkersAI>[0]["binding"];
 
@@ -29,8 +29,8 @@ const LIMITE = {
   contexto: 60_000,
   fontes: 40,
   limitacoes: 20,
-  saida: 2400,
-  esperaIA: 28_000,
+  saida: 1600,
+  esperaIA: 32_000,
   janelaMs: 60_000,
   porJanela: 30,
 } as const;
@@ -285,27 +285,35 @@ export async function handleBridgeChat(
   ];
 
   try {
-    const provedor = createWorkersAI({ binding: env.AI });
-    let falhaGeracao: unknown;
-    const resultado = streamText({
-      onError: ({ error }) => { falhaGeracao = error; },
-      model: provedor(MODELO),
-      system: promptDeSistema(modo as Modo),
-      messages: mensagens,
-      maxOutputTokens: LIMITE.saida,
-      abortSignal: AbortSignal.timeout(LIMITE.esperaIA),
-    });
-
-    const resposta = ((await resultado.text) || "").trim();
-    if (falhaGeracao) throw falhaGeracao;
-    if (!resposta) {
-      return respostaJson(
-        { error: "O Oráculo não conseguiu formular uma resposta agora.", code: "EMPTY_GENERATION" },
-        503,
-      );
+    // Native Workers AI binding: explicit documented Gemma thinking control.
+    const ai = env.AI as unknown as { run(model: string, input: Record<string, unknown>): Promise<unknown> };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const inicio = Date.now();
+    let raw: unknown;
+    try {
+      raw = await Promise.race([
+        ai.run(MODELO, {
+          messages: [{ role: "system", content: promptDeSistema(modo as Modo) }, ...mensagens],
+          chat_template_kwargs: { enable_thinking: false },
+          max_completion_tokens: LIMITE.saida,
+          stream: false,
+          temperature: 0.4,
+          store: false,
+        }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("AI timeout")), LIMITE.esperaIA);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
-    const finishReason = await resultado.finishReason;
-    return respostaJson({ answer: resposta, finishReason, truncated: finishReason === "length", complete: finishReason === "stop" });
+    const result = raw as { response?: string; choices?: Array<{ message?: { content?: string }; finish_reason?: string }>; finish_reason?: string };
+    const choice = result?.choices?.[0];
+    const resposta = (choice?.message?.content ?? result?.response ?? "").trim();
+    const finishReason = choice?.finish_reason ?? result?.finish_reason ?? "unknown";
+    console.log("bridge-chat completed", Date.now() - inicio, finishReason, resposta.length);
+    if (!resposta) return respostaJson({ error: "O Oráculo não conseguiu formular uma resposta agora.", code: "EMPTY_GENERATION" }, 503);
+    return respostaJson({ answer: resposta, finishReason, truncated: finishReason === "length", complete: finishReason === "stop" ? true : finishReason === "unknown" ? undefined : false });
   } catch (erro) {
     // Nunca registra corpo, cabeçalhos, segredo ou registros da campanha.
     const tipo = erro instanceof Error ? erro.name : "Unknown";
