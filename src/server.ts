@@ -1,6 +1,6 @@
 import { handleBridgeChat } from "./bridge-chat";
 import { createWorkersAI } from "workers-ai-provider";
-import { callable, routeAgentRequest, type Schedule } from "agents";
+import { callable, type Schedule } from "agents";
 import { getSchedulePrompt, scheduleSchema } from "agents/schedule";
 import { AIChatAgent, type OnChatMessageOptions } from "@cloudflare/ai-chat";
 import {
@@ -515,3 +515,4 @@ export default {
   } catch (error) { const stage = url.pathname === "/auth/login" ? "inicio" : url.pathname === "/auth/callback" ? "callback" : "sessao"; const kind = error instanceof Error ? error.name : "Unknown"; console.error("OAuth failure", stage, kind); return new Response("Falha de autenticação: " + stage + " (" + kind + ")", {status:503,headers:{"Cache-Control":"no-store"}}); }
  }
 } satisfies ExportedHandler<Env>;
+

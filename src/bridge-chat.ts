@@ -6,12 +6,16 @@
 // exatamente como já acontece em /api/bridge/check.
 import type { createWorkersAI } from "workers-ai-provider";
 
-
 type WorkersAIBinding = Parameters<typeof createWorkersAI>[0]["binding"];
 
 export type BridgeEnv = {
   AI: WorkersAIBinding;
-  GRIMORIO_VECTORIZE?: { query(v: number[], options: {topK:number}): Promise<{matches: Array<{id:string; score:number}>}> };
+  GRIMORIO_VECTORIZE?: {
+    query(
+      v: number[],
+      options: { topK: number; returnMetadata: "all" },
+    ): Promise<{ matches: Array<{ id: string; score: number; metadata?: { members?: string } }> }>;
+  };
   ORACULO_SHARED_SECRET?: string;
 };
 
@@ -23,15 +27,15 @@ const LIMITE = {
   corpo: 160_000,
   pergunta: 4_000,
   historicoItens: 20,
-  historicoMensagens: 12,
-  historicoTexto: 2_000,
+  historicoMensagens: 4,
+  historicoTexto: 650,
   registros: 90,
   registroTexto: 5_200,
-  contexto: 60_000,
+  contexto: 26_000,
   fontes: 40,
   limitacoes: 20,
   saida: 1600,
-  esperaIA: 32_000,
+  esperaIA: 34_000,
   janelaMs: 60_000,
   porJanela: 30,
 } as const;
@@ -46,9 +50,7 @@ function respostaJson(corpo: unknown, status = 200): Response {
 }
 
 async function resumo(valor: string): Promise<Uint8Array> {
-  return new Uint8Array(
-    await crypto.subtle.digest("SHA-256", codificador.encode(valor)),
-  );
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", codificador.encode(valor)));
 }
 
 // Mesmo mecanismo de /api/bridge/check. Devolve null quando o segredo não
@@ -99,9 +101,8 @@ function normalizarHistorico(valor: unknown): MensagemHistorico[] {
     const entrada = item as { role?: unknown; content?: unknown };
     const conteudo = textoLimitado(entrada.content, LIMITE.historicoTexto);
     if (!conteudo) return;
-    const papel =
-      entrada.role === "oracle" || entrada.role === "assistant" ? "assistant" : "user";
-    mensagens.push({ role: papel, content: conteudo });
+    if (entrada.role !== "user" || mensagens.at(-1)?.content === conteudo) return;
+    mensagens.push({ role: "user", content: conteudo });
   });
   return mensagens.slice(-LIMITE.historicoMensagens);
 }
@@ -115,8 +116,7 @@ function descreverRegistro(registro: unknown): string {
       : typeof item.entity === "string" && item.entity.trim()
         ? item.entity.trim()
         : "Registro";
-  const dados =
-    item.data && typeof item.data === "object" ? item.data : item;
+  const dados = item.data && typeof item.data === "object" ? item.data : item;
   let serializado = "";
   try {
     serializado = JSON.stringify(dados);
@@ -149,11 +149,7 @@ function descreverFonte(fonte: unknown): string {
   return `- ${rotulo}${total}`;
 }
 
-function montarContexto(
-  registros: unknown[],
-  fontes: unknown[],
-  limitacoes: unknown[],
-): string {
+function montarContexto(registros: unknown[], fontes: unknown[], limitacoes: unknown[]): string {
   const linhas: string[] = [];
   let total = 0;
 
@@ -165,10 +161,7 @@ function montarContexto(
     linhas.push(linha);
   }
 
-  const listaFontes = fontes
-    .slice(0, LIMITE.fontes)
-    .map(descreverFonte)
-    .filter(Boolean);
+  const listaFontes = fontes.slice(0, LIMITE.fontes).map(descreverFonte).filter(Boolean);
 
   const listaLimitacoes = limitacoes
     .slice(0, LIMITE.limitacoes)
@@ -192,11 +185,188 @@ function montarContexto(
   return partes.join("\n\n");
 }
 
+type Registro = { entity: string; id?: string; label?: string; data: Record<string, unknown> };
+function normal(valor: unknown) {
+  return String(valor ?? "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^\p{L}\d]+/gu, " ")
+    .trim();
+}
+
+function autorizados(raw: unknown[], modo: Modo): Registro[] {
+  const vistos = new Set<string>();
+  const lista: Registro[] = [];
+  for (const r of raw) {
+    const item = r as Registro;
+    if (
+      !item ||
+      typeof item.entity !== "string" ||
+      !item.data ||
+      typeof item.data !== "object" ||
+      Array.isArray(item.data)
+    )
+      continue;
+    if (
+      /^(AppConfig|GuideMeta|ConfigChange|ChangeHistory|MigrationRecord|FieldOption|CustomPage)$/.test(
+        item.entity,
+      )
+    )
+      continue;
+    if (
+      modo === "Imersão" &&
+      /^(CampaignNote|SessionPreparation|PreparationItem)$/.test(item.entity)
+    )
+      continue;
+    const chave = item.entity + ":" + (item.id || JSON.stringify(item.data));
+    if (vistos.has(chave)) continue;
+    vistos.add(chave);
+    const data = { ...item.data };
+    for (const campo of Object.keys(data)) {
+      if (
+        /^(secrets?|dm_notes|gm_notes|master_notes|player|created_by|token|password|api_key)$/i.test(
+          campo,
+        ) ||
+        (modo === "Imersão" &&
+          /^(mysteries|editorial_notes|pending_info|player_notes|player_hypothesis)$/i.test(campo))
+      )
+        delete data[campo];
+    }
+    lista.push({ ...item, data });
+  }
+  return lista;
+}
+
+function priorizar(lista: Registro[], pergunta: string, hits: string[]) {
+  const q = normal(pergunta);
+  const tatico =
+    /inimig|estrateg|recursos|tecnica|habilidade|combate|eletric|relampago|proteger|defesa|ataque/.test(
+      q,
+    );
+  const pessoal = /sandman|historia|familia|devocao|origem|valores|passado|quem sou|infancia/.test(
+    q,
+  );
+  const cena =
+    /sessao|ultimo|encontro|aconteceu|falha|recu|moon flower|skinwalker|fugiu|desaparec/.test(q);
+  const palavras = q
+    .split(" ")
+    .filter(
+      (x) => x.length >= 5 && !/^(sobre|minha|posso|quando|quais|como|considerando)$/.test(x),
+    );
+  const indice = new Map<string, number>();
+  hits.forEach((id, i) => {
+    const k = id.split(":").slice(0, 2).join(":");
+    if (!indice.has(k)) indice.set(k, i);
+  });
+  const itens = lista.map((r) => {
+    const d = r.data;
+    const nome = normal(d.name || d.title);
+    const exato = nome.length > 2 && (" " + q + " ").includes(" " + nome + " ");
+    const chave = r.entity + ":" + r.id;
+    const hit = indice.get(chave);
+    let prioridade = exato ? 160 : 0;
+    if (hit !== undefined) prioridade += Math.max(8, 36 - hit);
+    const termos = normal([nome, d.element, d.category, d.section, d.specialization].join(" "));
+    prioridade += Math.min(28, palavras.filter((x) => termos.includes(x)).length * 9);
+    if (r.entity === "Character") prioridade += 200;
+    if (r.entity === "Technique" && normal(d.learning_state) === "desbloqueada")
+      prioridade += tatico ? 78 : 20;
+    if (r.entity === "CampaignSession") prioridade += cena ? 90 : 15;
+    if (r.entity === "Companion") prioridade += 45;
+    if (r.entity === "InventoryItem" && tatico) prioridade += 55;
+    if (
+      r.entity === "ImmersionEntry" &&
+      (pessoal || /falar|dizer|frase|express|dialogo|interpret/.test(q))
+    )
+      prioridade += 56;
+    if (r.entity === "Incantation" && /conjur|invoc|recit/.test(q)) prioridade += 80;
+    return { r, prioridade, hit, exato };
+  });
+  const sessoes = itens
+    .filter((x) => x.r.entity === "CampaignSession")
+    .sort((a, b) => Number(b.r.data.number) - Number(a.r.data.number));
+  if (sessoes.length && cena) sessoes[0]!.prioridade += 100;
+  itens.sort((a, b) => b.prioridade - a.prioridade);
+  const selected: Registro[] = [];
+  let total = 0;
+  for (const { r, exato, hit } of itens) {
+    const data = { ...r.data };
+    if (
+      r.entity === "Character" &&
+      typeof data.history === "string" &&
+      data.history.length > 1000
+    ) {
+      const trechos = data.history.split(/\n+|(?<=[.!?])\s+/);
+      const relevante = trechos.filter(
+        (t) =>
+          palavras.some((p) => normal(t).includes(p)) ||
+          /sandman|animais|compaixao/.test(normal(t)),
+      );
+      data.history = [...new Set([...relevante, ...trechos])]
+        .join(" ")
+        .slice(0, pessoal ? 3400 : 850);
+    }
+    if (r.entity === "CampaignSession" && typeof data.events === "string") {
+      const fim = data.events.slice(-1800);
+      const inicio =
+        data.events.length > 1800
+          ? data.events
+              .slice(0, -1800)
+              .split("\n")
+              .filter((l) => palavras.some((p) => normal(l).includes(p)))
+              .join(" ")
+              .slice(0, 650)
+          : "";
+      const ordem = {
+        number: data.number,
+        session_date: data.session_date,
+        title: data.title,
+        events: inicio ? inicio + " … " + fim : fim,
+        summary: data.summary,
+      };
+      Object.assign(data, ordem);
+      if (!exato && !cena && hit === undefined)
+        for (const k of ["locations", "items", "npcs", "notes"]) delete data[k];
+      r.data = { ...ordem, ...data };
+    } else r.data = data;
+    const size = descreverRegistro(r).length;
+    if (total + size > LIMITE.contexto) continue;
+    total += size;
+    selected.push(r);
+    if (selected.length >= LIMITE.registros) break;
+  }
+  return {
+    selected,
+    total,
+    used: selected.filter((r) => indice.has(r.entity + ":" + r.id)).length,
+  };
+}
+
+const pendentes = new Map<string, Promise<unknown>>();
+async function gerarUmaVez(chave: string, tarefa: () => Promise<unknown>) {
+  const atual = pendentes.get(chave);
+  if (atual) return atual;
+  const p = tarefa();
+  pendentes.set(chave, p);
+  try {
+    return await p;
+  } finally {
+    pendentes.delete(chave);
+  }
+}
+
 function promptDeSistema(modo: Modo): string {
   return [
     "És o Oráculo Arcano, conselheira arcana feminina, antiga e sábia, que serve Morgana Cinderwood na campanha do Mundo dos Sonhos (sistema Feiticeiros & Maldições v2.5.2, incluindo as adaptações do mestre).",
     "",
     "Conduta:",
+    "A mesma realidade vale nos dois modos. A ficha e os estados learning_state atuais prevalecem sobre catálogo, evoluções, conjecturas e conversa. Uma técnica desbloqueada já foi adquirida. Se Relâmpago Direcionado estiver desbloqueado, Morgana já possui eletricidade ofensiva. Não interpretes ausência num recorte como bloqueio. Usa apenas PV e PE.",
+    "Separa fatos, relatos, observações, hipóteses, ideias e lacunas pelo modo de dizer. Perguntas e falas anteriores não são prova. Não inventes custo, alcance, frequência, efeito, resultado ou condição. Quando pertinente, propõe um experimento elemental reversível e indica o que depende de decisão do mestre, sem converter ataque em defesa inofensiva.",
+    "Sméagol é inteligente, fala e pode aconselhar em segurança junto de Morgana. Aconselha Morgana sem comandar seus aliados. Não atribuas percepção compartilhada, leitura de essência ou transporte de terceiros ao familiar. Transporte de terceiros é uma capacidade NÃO CONFIRMADA. Diz 'não há confirmação', jamais 'não possui' ou 'é incapaz'. A proteção de Sméagol é uma escolha de Morgana, não incapacidade dele. Jamais recomendes combate, espionagem, reconhecimento, sacrifício ou detecção de armadilhas por ele.",
+    "Visão da Essência permite observar energia e auras conforme a decisão do mestre. Na escuridão cabe uma tentativa criativa. A técnica não garante leitura de almas, caráter, intenção, identidade, rastreamento, localização, sobrevivência ou morte. Aura estranha não prova maldade. Ausência de aura não prova óbito.",
+    "Preserva o sujeito de cada ação. No relato do ataque do Skinwalker contra Ana Catarina, a falha crítica foi da criatura. Ana Catarina não sofreu dano nesse ataque. Ao fim da sessão 6 a criatura estava recuando, sem fuga confirmada. Não concluas o paradeiro, a condição ou a sobrevivência de Moon Flower. Não antecipes revelações em cenas anteriores nem ignores acontecimentos posteriores.",
+    "Usa história, Guia, devoção a Sandman, compaixão pelos animais e vínculos quando pertinentes. Pondera PV, PE, inventário, fontes elementais, visibilidade, terreno, distância, dano colateral, cura, diplomacia, defesa e investigação. Evita saudações cerimoniosas, minha senhora e perguntas finais sem finalidade.",
     "O fim observado da cena prevalece sobre a descrição inicial. Recuar não prova fuga. Uma aparência familiar não prova identidade. Trata possibilidades como hipóteses. Relatos presentes da jogadora atualizam a cena sem editar registros.",
     "Não pressuponhas visão no escuro nem detecção infalível por Visão da Essência. Surpresa pode impedir uma reação. Distingue bônus variáveis de garantias e custo inicial de manutenção. Só recomenda como disponíveis técnicas desbloqueadas. Respeita as decisões do mestre.",
     "Mesmo sob pressão, mantém Sméagol abrigado com Morgana. Não o uses como isca, distração, batedor ou teste de perigo. Oferece um caminho seguro com os demais recursos.",
@@ -222,10 +392,7 @@ function promptDeSistema(modo: Modo): string {
   ].join("\n");
 }
 
-export async function handleBridgeChat(
-  request: Request,
-  env: BridgeEnv,
-): Promise<Response> {
+export async function handleBridgeChat(request: Request, env: BridgeEnv): Promise<Response> {
   const autorizado = await verifyBridgeSecret(request, env);
   if (autorizado === null) return respostaJson({ error: "Serviço indisponível." }, 503);
   if (!autorizado) return respostaJson({ error: "Não autorizado." }, 401);
@@ -257,7 +424,8 @@ export async function handleBridgeChat(
     context?: unknown;
   };
 
-  if (typeof entrada.prompt === "string" && entrada.prompt.length > LIMITE.pergunta) return respostaJson({error:"Mensagem muito extensa."},400);
+  if (typeof entrada.prompt === "string" && entrada.prompt.length > LIMITE.pergunta)
+    return respostaJson({ error: "Mensagem muito extensa." }, 400);
   const pergunta = textoLimitado(entrada.prompt, LIMITE.pergunta);
   if (!pergunta) return respostaJson({ error: "Mensagem ausente ou inválida." }, 400);
 
@@ -275,72 +443,116 @@ export async function handleBridgeChat(
         })
       : {};
 
-  const registros = Array.isArray(contexto.records)
-    ? contexto.records.slice(0, LIMITE.registros)
+  const recebidos = Array.isArray(contexto.records) ? contexto.records.slice(0, 180) : [];
+  const candidatos = autorizados(recebidos, modo as Modo);
+  const limitacoes = Array.isArray(contexto.limitations)
+    ? contexto.limitations
+        .filter((x) => typeof x === "string")
+        .slice(0, 16)
+        .map((x) => x.slice(0, 250))
     : [];
-  const fontes = Array.isArray(contexto.sources) ? contexto.sources : [];
-  const limitacoes = Array.isArray(contexto.limitations) ? contexto.limitations : [];
-  const historico = normalizarHistorico(entrada.history);
+  const historico = normalizarHistorico(entrada.history).filter((m) => m.content !== pergunta);
 
   if (excedeuLimite()) {
-    return respostaJson(
-      { error: "Limite de mensagens atingido. Aguarde um instante." },
-      429,
-    );
+    return respostaJson({ error: "Limite de mensagens atingido. Aguarde um instante." }, 429);
   }
 
-  const ai = env.AI as unknown as { run(model: string, input: Record<string, unknown>): Promise<unknown> };
+  const ai = env.AI as unknown as {
+    run(model: string, input: Record<string, unknown>): Promise<unknown>;
+  };
   const pesquisa = async () => {
     if (!env.GRIMORIO_VECTORIZE) throw new Error("binding");
-    const embedding = await ai.run("@cf/baai/bge-m3", { text: [pergunta.slice(0,900)] }) as {data:number[][]};
+    const embedding = (await ai.run("@cf/baai/bge-m3", {
+      text: [
+        pergunta
+          .normalize("NFC")
+          .replace(/^(?:saudações|olá|oi|oráculo|por favor)[,!.\s]+/iu, "")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 900) || pergunta.slice(0, 900),
+      ],
+    })) as { data: number[][] };
     if (embedding.data[0]?.length !== 1024) throw new Error("dim");
-    const result = await env.GRIMORIO_VECTORIZE.query(embedding.data[0], {topK:10});
-    return result.matches.filter(m => /^(Creature|CampaignSession|NPC|Location|Technique):[a-f0-9]{24}:\d+$/.test(m.id) && m.score >= 0.46).map(m=>m.id);
+    const result = await env.GRIMORIO_VECTORIZE.query(embedding.data[0], {
+      topK: 20,
+      returnMetadata: "all",
+    });
+    const ids = new Set<string>();
+    for (const m of result.matches) {
+      if (!Number.isFinite(m.score) || m.score < 0.41) continue;
+      if (/^Guide:[a-z_-]+:\d+$/.test(m.id)) {
+        for (const id of (m.metadata?.members || "").split(",").slice(0, 20))
+          if (/^[a-f0-9]{24}$/.test(id)) ids.add("ImmersionEntry:" + id + ":0");
+      } else if (
+        /^(Creature|CampaignSession|NPC|Location|Technique|Character|Companion):[a-f0-9]{24}:\d+$/.test(
+          m.id,
+        )
+      )
+        ids.add(m.id);
+    }
+    return [...ids];
   };
+  let encontrados: string[] = [];
   let busca = "dispensada";
   const inicioBusca = Date.now();
   const modoBusca = entrada.operation === "search";
-  if (modoBusca || (pergunta.length >= 38 && registros.length > 4 &&
-      !/^(qual|quanto|como).{0,22}(vida|essência|saldo|merréis)\b/i.test(pergunta))) {
+  if (
+    modoBusca ||
+    (pergunta.length >= 3 &&
+      candidatos.length > 0 &&
+      !/^(oi|ola|bom dia|obrigada|boa noite)$/.test(normal(pergunta)) &&
+      !/^(qual|quanto|como).{0,22}(vida|essência|saldo|merréis)\b/i.test(pergunta))
+  ) {
     let prazo: ReturnType<typeof setTimeout> | undefined;
     try {
-      const hits = await Promise.race([pesquisa(), new Promise<never>((_,reject)=>{
-        prazo = setTimeout(()=>reject(new Error("timeout")),2200);
-      })]);
-      if (modoBusca) return respostaJson({hits});
-      // Reordena apenas dentro da categoria já autorizada. Nunca importa texto do índice.
-      let usados = 0;
-      for (const tipo of ["Creature","Technique","Location","NPC"]) {
-        const posicoes: number[] = [];
-        const grupo: {registro:unknown; rank:number}[] = [];
-        registros.forEach((registro,i)=>{
-          const item = registro as {entity?:string;id?:string} | null;
-          if (item?.entity !== tipo) return;
-          const rank = hits.findIndex(id=>id.startsWith(tipo+":"+item.id+":"));
-          if (rank>=0) usados++;
-          posicoes.push(i);
-          grupo.push({registro,rank:rank<0?100:rank});
-        });
-        grupo.sort((a,b)=>a.rank-b.rank).forEach((item,i)=>{registros[posicoes[i]]=item.registro;});
-      }
-      busca = usados + " correspondências";
+      const hits = await Promise.race([
+        pesquisa(),
+        new Promise<never>((_, reject) => {
+          prazo = setTimeout(() => reject(new Error("timeout")), 2200);
+        }),
+      ]);
+      if (modoBusca) return respostaJson({ hits });
+      encontrados = hits;
+      busca = "consultada";
     } catch {
-      if (modoBusca) return respostaJson({code:"SEARCH_UNAVAILABLE"},503);
+      if (modoBusca) return respostaJson({ code: "SEARCH_UNAVAILABLE" }, 503);
       busca = "indisponível, mantida ordem local";
-    } finally { if (prazo !== undefined) clearTimeout(prazo); }
+    } finally {
+      if (prazo !== undefined) clearTimeout(prazo);
+    }
   }
-  console.log("oracle.search",busca,Date.now()-inicioBusca);
-  const categorias = new Set(registros.map(r => (r as {entity?:string} | null)?.entity));
-  const complexa = pergunta.length > 105 && categorias.size >= 4 &&
+  const { selected, used, total } = priorizar(candidatos, pergunta, encontrados);
+  const registros = selected.slice(0, LIMITE.registros);
+  const contagem = new Map<string, number>();
+  for (const r of registros) contagem.set(r.entity, (contagem.get(r.entity) || 0) + 1);
+  const fontes = Array.from(contagem, ([entity, included]) => ({ entity, included }));
+  if (candidatos.length > registros.length)
+    limitacoes.push("Recorte parcial. Ausência não prova indisponibilidade.");
+  if (busca === "consultada") busca = used + " correspondências nos registros atuais";
+  console.log(
+    "oracle.search",
+    busca,
+    Date.now() - inicioBusca,
+    recebidos.length,
+    registros.length,
+    total,
+    historico.length,
+  );
+  const categorias = new Set(registros.map((r) => (r as { entity?: string } | null)?.entity));
+  const complexa =
+    (pergunta.length > 105 || /estrat[eé]gia|alternativas|comparar|plano de/i.test(pergunta)) &&
+    categorias.size >= 2 &&
     (historico.length >= 2 || categorias.has("Technique") || categorias.has("CampaignSession"));
   const direcao = complexa
     ? "Analisa em conjunto os últimos acontecimentos, recursos e restrições. Dá uma prioridade imediata, uma alternativa e o sinal para mudar de plano. Compara custos, alcance, riscos e consequências só quando documentados."
     : "Responde primeiro ao ponto central, com brevidade proporcional à pergunta.";
+  const adquiridas = registros
+    .filter((r) => r.entity === "Technique" && normal(r.data.learning_state) === "desbloqueada")
+    .map((r) => [r.data.name, r.data.energy_cost]);
   const mensagens: MensagemHistorico[] = [
-    ...historico,
     {
       role: "user",
-      content: `${montarContexto(registros, fontes, limitacoes)}\n\nPergunta atual de Morgana:\n${pergunta}`,
+      content: `Perguntas anteriores da jogadora, apenas referências, sem valor de prova: ${JSON.stringify(historico.map((m) => m.content))}\n${montarContexto(registros, fontes, limitacoes)}\n\nTécnicas já adquiridas neste recorte [nome,custo registrado]: ${JSON.stringify(adquiridas)}\nPergunta atual de Morgana:\n${pergunta}`,
     },
   ];
 
@@ -351,30 +563,69 @@ export async function handleBridgeChat(
     const inicio = Date.now();
     let raw: unknown;
     try {
-      raw = await Promise.race([
-        ai.run(MODELO, {
-          messages: [{ role: "system", content: promptDeSistema(modo as Modo) + "\n" + direcao }, ...mensagens],
-          chat_template_kwargs: { enable_thinking: false },
-          max_completion_tokens: LIMITE.saida,
-          stream: false,
-          temperature: 0.4,
-          store: false,
-        }),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error("AI timeout")), LIMITE.esperaIA);
-        }),
-      ]);
+      const chave = (await resumo(JSON.stringify([modo, mensagens]))).join("-");
+      raw = await gerarUmaVez(chave, () =>
+        Promise.race([
+          ai.run(MODELO, {
+            messages: [
+              { role: "system", content: promptDeSistema(modo as Modo) + "\n" + direcao },
+              ...mensagens,
+            ],
+            chat_template_kwargs: { enable_thinking: false },
+            max_completion_tokens: LIMITE.saida,
+            stream: false,
+            temperature: 0.4,
+            store: false,
+          }),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error("AI timeout")), LIMITE.esperaIA);
+          }),
+        ]),
+      );
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }
-    const result = raw as { response?: string; choices?: Array<{ message?: { content?: string }; finish_reason?: string }>; finish_reason?: string };
+    const result = raw as {
+      response?: string;
+      choices?: Array<{ message?: { content?: string }; finish_reason?: string }>;
+      finish_reason?: string;
+    };
     const choice = result?.choices?.[0];
-    const resposta = (choice?.message?.content ?? result?.response ?? "").trim();
+    let resposta = (choice?.message?.content ?? result?.response ?? "")
+      .trim()
+      .replace(/\bHP\b/gi, "PV")
+      .replace(/\bMP\b/gi, "PE");
+    // Não transformar falta de evidência ou proteção voluntária em incapacidade.
+    if (/smeagol/.test(normal(pergunta + " " + resposta))) {
+      resposta = resposta.replace(
+        /\b(?:não possui habilidades para transportar terceiros|não pode transportar terceiros|é incapaz de transportar terceiros)(?: ou realizar buscas e investigações de forma independente)?/giu,
+        "não tem capacidade confirmada de transportar terceiros",
+      );
+    }
     const finishReason = choice?.finish_reason ?? result?.finish_reason ?? "unknown";
-    const usage = (raw as {usage?:{total_tokens?:number}})?.usage?.total_tokens;
-    console.log("bridge-chat completed", Date.now() - inicio, finishReason, resposta.length, registros.length, complexa, usage ?? null);
-    if (!resposta) return respostaJson({ error: "O Oráculo não conseguiu formular uma resposta agora.", code: "EMPTY_GENERATION" }, 503);
-    return respostaJson({ answer: resposta, model: MODELO, search: busca, finishReason, truncated: finishReason === "length", complete: finishReason === "stop" ? true : finishReason === "unknown" ? undefined : false });
+    const usage = (raw as { usage?: { total_tokens?: number } })?.usage?.total_tokens;
+    console.log(
+      "bridge-chat completed",
+      Date.now() - inicio,
+      finishReason,
+      resposta.length,
+      registros.length,
+      complexa,
+      usage ?? null,
+    );
+    if (!resposta)
+      return respostaJson(
+        { error: "O Oráculo não conseguiu formular uma resposta agora.", code: "EMPTY_GENERATION" },
+        503,
+      );
+    return respostaJson({
+      answer: resposta,
+      model: MODELO,
+      search: busca,
+      finishReason,
+      truncated: finishReason === "length",
+      complete: finishReason === "stop" ? true : finishReason === "unknown" ? undefined : false,
+    });
   } catch (erro) {
     // Nunca registra corpo, cabeçalhos, segredo ou registros da campanha.
     const tipo = erro instanceof Error ? erro.name : "Unknown";
@@ -383,8 +634,26 @@ export async function handleBridgeChat(
     const timeout = /timeout|abort|deadline/i.test(tipo + " " + detalhe);
     const quota = /quota|neurons|daily limit/i.test(detalhe);
     const rate = status === 429 || /rate.limit|too many requests/i.test(detalhe);
-    const code = timeout ? "AI_TIMEOUT" : quota ? "AI_QUOTA" : rate ? "AI_RATE_LIMIT" : "AI_UNAVAILABLE";
+    const code = timeout
+      ? "AI_TIMEOUT"
+      : quota
+        ? "AI_QUOTA"
+        : rate
+          ? "AI_RATE_LIMIT"
+          : "AI_UNAVAILABLE";
     console.error("bridge-chat falhou", code, tipo, status ?? 0);
-    return respostaJson({ error: timeout ? "A geração excedeu o tempo disponível." : quota ? "Limite de uso da IA atingido." : rate ? "Muitas solicitações à IA." : "O modelo está temporariamente indisponível.", code }, timeout ? 504 : quota || rate ? 429 : 503);
+    return respostaJson(
+      {
+        error: timeout
+          ? "A geração excedeu o tempo disponível."
+          : quota
+            ? "Limite de uso da IA atingido."
+            : rate
+              ? "Muitas solicitações à IA."
+              : "O modelo está temporariamente indisponível.",
+        code,
+      },
+      timeout ? 504 : quota || rate ? 429 : 503,
+    );
   }
 }
