@@ -37,5 +37,11 @@
       "enabled": true,
       "invocation_logs": false
     }
-  }
+  },
+  "vectorize": [
+    {
+      "binding": "GRIMORIO_VECTORIZE",
+      "index_name": "oraculo-arcano"
+    }
+  ]
 }
