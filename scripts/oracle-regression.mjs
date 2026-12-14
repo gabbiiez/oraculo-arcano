@@ -96,3 +96,49 @@ assert.equal((await call()).status, 503);
 fail = false;
 assert.equal((await call()).status, 200);
 console.log("Regression OK");
+
+const required = [
+  "Character",
+  "ImmersionEntry",
+  "InventoryItem",
+  "Technique",
+  "Companion",
+  "CampaignSession",
+];
+for (const budget of [34700, 48000]) {
+  const batch = Array.from({ length: 90 }, (_, i) => ({
+    entity: required[i - 84] ?? "Stat",
+    id: String(i),
+    label: "Fonte " + i,
+    data: { tag: "marcador-" + i + "!", text: "ação ".repeat(36) },
+  }));
+  Object.assign(batch[84].data, { history: "Sandman ".repeat(900) + "HISTORIA_INTEIRA" });
+  Object.assign(batch[86].data, { name: "Poção de teste", quantity: 3 });
+  Object.assign(batch[87].data, { name: "Relâmpago Direcionado", learning_state: "Desbloqueada" });
+  Object.assign(batch[89].data, { events: "INICIO_CRONICA" + "c".repeat(2200) + "FIM_CRONICA" });
+  const size = () => batch.reduce((n, r) => n + JSON.stringify(r).length, 0);
+  batch[0].data.text += "x".repeat(budget - size());
+  assert.equal(size(), budget);
+  const sources = required.map((entity) => ({ entity, matched_by: "obrigatória" }));
+  for (const mode of ["Imersão", "Estratégico"]) {
+    const result = await call({
+      mode,
+      history: [],
+      prompt: "Como recuperar PV e PE?",
+      context: { records: batch, sources },
+    });
+    assert.equal(result.status, 200);
+    const [system, user] = last.map((m) => m.content);
+    for (const item of batch) assert.ok(user.includes(JSON.stringify(item.data)), item.data.tag);
+    for (const marker of [
+      "aura distorcida",
+      "imobilização",
+      "quantidade real",
+      "Não confundas quantidade",
+      "Sméagol é inteligente",
+      "transporte de terceiros",
+    ])
+      assert.ok(system.includes(marker), marker);
+    console.log("Contexto intacto", mode, budget, batch.length);
+  }
+}

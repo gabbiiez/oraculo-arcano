@@ -30,8 +30,8 @@ const LIMITE = {
   historicoMensagens: 4,
   historicoTexto: 650,
   registros: 90,
-  registroTexto: 5_200,
-  contexto: 26_000,
+  // Mesmo orçamento da Base44: soma de JSON.stringify(item).length, não bytes UTF-8.
+  contexto: 48_000,
   fontes: 40,
   limitacoes: 20,
   saida: 1600,
@@ -124,7 +124,7 @@ function descreverRegistro(registro: unknown): string {
     serializado = "";
   }
   if (!serializado || serializado === "{}") return "";
-  return `[${rotulo}] ${serializado.slice(0, LIMITE.registroTexto)}`;
+  return `[${rotulo}] ${serializado}`;
 }
 
 function descreverFonte(fonte: unknown): string {
@@ -238,7 +238,16 @@ function autorizados(raw: unknown[], modo: Modo): Registro[] {
   return lista;
 }
 
-function priorizar(lista: Registro[], pergunta: string, hits: string[]) {
+function priorizar(lista: Registro[], pergunta: string, hits: string[], fontes: unknown[]) {
+  const essenciais = new Set<string>();
+  for (const fonte of fontes) {
+    const f = fonte as { entity?: unknown; matched_by?: unknown } | null;
+    if (
+      typeof f?.entity === "string" &&
+      ["nucleo", "obrigatoria", "cronologia"].includes(normal(f.matched_by))
+    )
+      essenciais.add(f.entity);
+  }
   const q = normal(pergunta);
   const tatico =
     /inimig|estrateg|recursos|tecnica|habilidade|combate|eletric|relampago|proteger|defesa|ataque/.test(
@@ -287,12 +296,23 @@ function priorizar(lista: Registro[], pergunta: string, hits: string[]) {
     .filter((x) => x.r.entity === "CampaignSession")
     .sort((a, b) => Number(b.r.data.number) - Number(a.r.data.number));
   if (sessoes.length && cena) sessoes[0]!.prioridade += 100;
-  itens.sort((a, b) => b.prioridade - a.prioridade);
+  itens.sort(
+    (a, b) =>
+      Number(essenciais.has(b.r.entity)) - Number(essenciais.has(a.r.entity)) ||
+      b.prioridade - a.prioridade,
+  );
+  // Não recortar novamente uma projeção válida. Compactar só o excedente fora do contrato.
+  const excedente =
+    lista.length > LIMITE.registros ||
+    lista.reduce((n, r) => n + JSON.stringify(r).length, 0) > LIMITE.contexto;
+  const orcamento = excedente && !essenciais.size ? 26_000 : LIMITE.contexto;
   const selected: Registro[] = [];
   let total = 0;
   for (const { r, exato, hit } of itens) {
     const data = { ...r.data };
     if (
+      excedente &&
+      !essenciais.has(r.entity) &&
       r.entity === "Character" &&
       typeof data.history === "string" &&
       data.history.length > 1000
@@ -307,7 +327,12 @@ function priorizar(lista: Registro[], pergunta: string, hits: string[]) {
         .join(" ")
         .slice(0, pessoal ? 3400 : 850);
     }
-    if (r.entity === "CampaignSession" && typeof data.events === "string") {
+    if (
+      excedente &&
+      !essenciais.has(r.entity) &&
+      r.entity === "CampaignSession" &&
+      typeof data.events === "string"
+    ) {
       const fim = data.events.slice(-1800);
       const inicio =
         data.events.length > 1800
@@ -330,8 +355,8 @@ function priorizar(lista: Registro[], pergunta: string, hits: string[]) {
         for (const k of ["locations", "items", "npcs", "notes"]) delete data[k];
       r.data = { ...ordem, ...data };
     } else r.data = data;
-    const size = descreverRegistro(r).length;
-    if (total + size > LIMITE.contexto) continue;
+    const size = JSON.stringify(r).length;
+    if (total + size > orcamento) continue;
     total += size;
     selected.push(r);
     if (selected.length >= LIMITE.registros) break;
@@ -363,6 +388,9 @@ function promptDeSistema(modo: Modo): string {
     "Conduta:",
     "A mesma realidade vale nos dois modos. A ficha e os estados learning_state atuais prevalecem sobre catálogo, evoluções, conjecturas e conversa. Uma técnica desbloqueada já foi adquirida. Se Relâmpago Direcionado estiver desbloqueado, Morgana já possui eletricidade ofensiva. Não interpretes ausência num recorte como bloqueio. Usa apenas PV e PE.",
     "Separa fatos, relatos, observações, hipóteses, ideias e lacunas pelo modo de dizer. Perguntas e falas anteriores não são prova. Não inventes custo, alcance, frequência, efeito, resultado ou condição. Quando pertinente, propõe um experimento elemental reversível e indica o que depende de decisão do mestre, sem converter ataque em defesa inofensiva.",
+    "Não presumas aura distorcida, assinatura energética nem qualquer traço de energia do Skinwalker sem confirmação explícita nos registros. Uma tentativa de observar a aura não antecipa seu resultado.",
+    "Relâmpago Direcionado causa o efeito registrado. Dano elétrico não implica interrupção, imobilização, paralisia nem controle de movimento. Não atribuas tais efeitos sem regra explícita. Uma ideia experimental depende de decisão do mestre.",
+    "Ao aconselhar recuperação de PV ou PE, cita o nome e a quantidade real disponível de cada recurso recomendado conforme InventoryItem. Não recomendes usar estoque zero. Não confundas quantidade com potência. Só dá valores de cura ou restauração explicitamente registrados para o item. Se faltarem dados, identifica a lacuna sem estimar.",
     "Sméagol é inteligente, fala e pode aconselhar em segurança junto de Morgana. Aconselha Morgana sem comandar seus aliados. Não atribuas percepção compartilhada, leitura de essência ou transporte de terceiros ao familiar. Transporte de terceiros é uma capacidade NÃO CONFIRMADA. Diz 'não há confirmação', jamais 'não possui' ou 'é incapaz'. A proteção de Sméagol é uma escolha de Morgana, não incapacidade dele. Jamais recomendes combate, espionagem, reconhecimento, sacrifício ou detecção de armadilhas por ele.",
     "Visão da Essência permite observar energia e auras conforme a decisão do mestre. Na escuridão cabe uma tentativa criativa. A técnica não garante leitura de almas, caráter, intenção, identidade, rastreamento, localização, sobrevivência ou morte. Aura estranha não prova maldade. Ausência de aura não prova óbito.",
     "Preserva o sujeito de cada ação. No relato do ataque do Skinwalker contra Ana Catarina, a falha crítica foi da criatura. Ana Catarina não sofreu dano nesse ataque. Ao fim da sessão 6 a criatura estava recuando, sem fuga confirmada. Não concluas o paradeiro, a condição ou a sobrevivência de Moon Flower. Não antecipes revelações em cenas anteriores nem ignores acontecimentos posteriores.",
@@ -521,7 +549,12 @@ export async function handleBridgeChat(request: Request, env: BridgeEnv): Promis
       if (prazo !== undefined) clearTimeout(prazo);
     }
   }
-  const { selected, used, total } = priorizar(candidatos, pergunta, encontrados);
+  const { selected, used, total } = priorizar(
+    candidatos,
+    pergunta,
+    encontrados,
+    Array.isArray(contexto.sources) ? contexto.sources : [],
+  );
   const registros = selected.slice(0, LIMITE.registros);
   const contagem = new Map<string, number>();
   for (const r of registros) contagem.set(r.entity, (contagem.get(r.entity) || 0) + 1);
