@@ -1,3 +1,4 @@
+import { handleBridgeChat } from "./bridge-chat";
 import { createWorkersAI } from "workers-ai-provider";
 import { callable, routeAgentRequest, type Schedule } from "agents";
 import { getSchedulePrompt, scheduleSchema } from "agents/schedule";
@@ -483,6 +484,7 @@ export default {
     let diff=0; for(let i=0;i<a.length;i++) diff |= a[i]^b[i];
     return Response.json({connected:diff===0},{status:diff===0?200:401,headers:{"Cache-Control":"no-store"}});
    }
+   if (url.pathname === "/api/bridge/chat" && request.method === "POST") return await handleBridgeChat(request, env);
    if (!env.GITHUB_CLIENT_ID || !env.GITHUB_CLIENT_SECRET) return new Response("Unavailable",{status:503});
    if (url.pathname === "/auth/login" && request.method === "GET") return handleGitHubLogin(request, env);
    if (url.pathname === "/auth/callback" && request.method === "GET") return await handleGitHubCallback(request, env);
