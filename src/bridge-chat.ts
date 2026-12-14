@@ -26,7 +26,7 @@ const LIMITE = {
   historicoMensagens: 12,
   historicoTexto: 2_000,
   registros: 90,
-  registroTexto: 4_000,
+  registroTexto: 5_200,
   contexto: 60_000,
   fontes: 40,
   limitacoes: 20,
@@ -290,22 +290,46 @@ export async function handleBridgeChat(
   }
 
   const ai = env.AI as unknown as { run(model: string, input: Record<string, unknown>): Promise<unknown> };
-  if (entrada.operation === "search") {
-    const start = Date.now();
+  const pesquisa = async () => {
+    if (!env.GRIMORIO_VECTORIZE) throw new Error("binding");
+    const embedding = await ai.run("@cf/baai/bge-m3", { text: [pergunta.slice(0,900)] }) as {data:number[][]};
+    if (embedding.data[0]?.length !== 1024) throw new Error("dim");
+    const result = await env.GRIMORIO_VECTORIZE.query(embedding.data[0], {topK:10});
+    return result.matches.filter(m => /^(Creature|CampaignSession|NPC|Location|Technique):[a-f0-9]{24}:\d+$/.test(m.id) && m.score >= 0.46).map(m=>m.id);
+  };
+  let busca = "dispensada";
+  const inicioBusca = Date.now();
+  const modoBusca = entrada.operation === "search";
+  if (modoBusca || (pergunta.length >= 38 && registros.length > 4 &&
+      !/^(qual|quanto|como).{0,22}(vida|essência|saldo|merréis)\b/i.test(pergunta))) {
+    let prazo: ReturnType<typeof setTimeout> | undefined;
     try {
-      if (!env.GRIMORIO_VECTORIZE) throw new Error("binding");
-      const embedding = await ai.run("@cf/baai/bge-m3", { text: [pergunta.slice(0, 900)] }) as {data:number[][]};
-      if (embedding.data[0]?.length !== 1024) throw new Error("dim");
-      const result = await env.GRIMORIO_VECTORIZE.query(embedding.data[0], {topK: 10});
-      const hits = result.matches.filter(m => /^(Creature|CampaignSession|NPC|Location|Technique):[a-f0-9]{24}:\d+$/.test(m.id) && m.score >= 0.42)
-        .map(m => m.id);
-      console.log("oracle.search", hits.length, Date.now()-start);
-      return respostaJson({hits});
+      const hits = await Promise.race([pesquisa(), new Promise<never>((_,reject)=>{
+        prazo = setTimeout(()=>reject(new Error("timeout")),2200);
+      })]);
+      if (modoBusca) return respostaJson({hits});
+      // Reordena apenas dentro da categoria já autorizada. Nunca importa texto do índice.
+      let usados = 0;
+      for (const tipo of ["Creature","Technique","Location","NPC"]) {
+        const posicoes: number[] = [];
+        const grupo: {registro:unknown; rank:number}[] = [];
+        registros.forEach((registro,i)=>{
+          const item = registro as {entity?:string;id?:string} | null;
+          if (item?.entity !== tipo) return;
+          const rank = hits.findIndex(id=>id.startsWith(tipo+":"+item.id+":"));
+          if (rank>=0) usados++;
+          posicoes.push(i);
+          grupo.push({registro,rank:rank<0?100:rank});
+        });
+        grupo.sort((a,b)=>a.rank-b.rank).forEach((item,i)=>{registros[posicoes[i]]=item.registro;});
+      }
+      busca = usados + " correspondências";
     } catch {
-      console.warn("oracle.search.fallback", Date.now()-start);
-      return respostaJson({code:"SEARCH_UNAVAILABLE"},503);
-    }
+      if (modoBusca) return respostaJson({code:"SEARCH_UNAVAILABLE"},503);
+      busca = "indisponível, mantida ordem local";
+    } finally { if (prazo !== undefined) clearTimeout(prazo); }
   }
+  console.log("oracle.search",busca,Date.now()-inicioBusca);
   const categorias = new Set(registros.map(r => (r as {entity?:string} | null)?.entity));
   const complexa = pergunta.length > 105 && categorias.size >= 4 &&
     (historico.length >= 2 || categorias.has("Technique") || categorias.has("CampaignSession"));
@@ -350,7 +374,7 @@ export async function handleBridgeChat(
     const usage = (raw as {usage?:{total_tokens?:number}})?.usage?.total_tokens;
     console.log("bridge-chat completed", Date.now() - inicio, finishReason, resposta.length, registros.length, complexa, usage ?? null);
     if (!resposta) return respostaJson({ error: "O Oráculo não conseguiu formular uma resposta agora.", code: "EMPTY_GENERATION" }, 503);
-    return respostaJson({ answer: resposta, finishReason, truncated: finishReason === "length", complete: finishReason === "stop" ? true : finishReason === "unknown" ? undefined : false });
+    return respostaJson({ answer: resposta, model: MODELO, search: busca, finishReason, truncated: finishReason === "length", complete: finishReason === "stop" ? true : finishReason === "unknown" ? undefined : false });
   } catch (erro) {
     // Nunca registra corpo, cabeçalhos, segredo ou registros da campanha.
     const tipo = erro instanceof Error ? erro.name : "Unknown";
