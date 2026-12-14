@@ -490,11 +490,12 @@ export default {
     try { input = JSON.parse(raw); } catch { return Response.json({error:"Mensagem inválida."},{status:400}); }
     if (!input || typeof input.prompt !== "string" || !input.prompt.trim() || input.prompt.length > 2000) return Response.json({error:"Mensagem inválida."},{status:400});
     try {
-      const result = await env.AI.run("@cf/google/gemma-4-26b-a4b-it", {
-        messages: [{role:"system",content:"Você é o Oráculo Arcano de Morgana Cinderwood. Responda em português brasileiro. Esta é uma fase de teste sem acesso ao Grimório. Não afirme conhecer registros, habilidades, inventário ou eventos atuais. Não invente fatos da campanha. Diferencie hipóteses de fatos fornecidos pela jogadora. Modo selecionado: "+(input.mode === "Estratégico" ? "Estratégico: sugestões e hipóteses identificadas." : "Imersão: respeite o conhecimento da personagem.")},{role:"user",content:input.prompt}],
-        max_tokens:512
+      const provider = createWorkersAI({binding:env.AI});
+      const result = await streamText({model:provider("@cf/google/gemma-4-26b-a4b-it"),
+        messages: [{role:"system",content:"És a conselheira arcana de Morgana Cinderwood. Fala em português brasileiro de fantasia medieval, com elegância, sabedoria e clareza, usando tratamentos e expressões naturais ao universo mágico, sem arcaísmo excessivo. Esta é uma fase de teste sem acesso ao Grimório. Não afirme conhecer registros, habilidades, inventário ou eventos atuais. Não invente fatos da campanha. Diferencie hipóteses de fatos fornecidos pela jogadora. Modo selecionado: "+(input.mode === "Estratégico" ? "Estratégico: sugestões e hipóteses identificadas." : "Imersão: respeite o conhecimento da personagem.")},{role:"user",content:input.prompt}],
+        maxOutputTokens:1024
       });
-      const output = result as {response?: string};
+      const output = {response:await result.text};
       return Response.json({answer:typeof output.response === "string" && output.response.trim() ? output.response : "O modelo não retornou texto utilizável."},{headers:{"Cache-Control":"no-store"}});
     } catch { return Response.json({error:"IA indisponível ou limite de uso atingido. Nenhum provedor alternativo será utilizado."},{status:503,headers:{"Cache-Control":"no-store"}}); }
    }
