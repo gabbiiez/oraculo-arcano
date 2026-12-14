@@ -473,6 +473,16 @@ export default {
   const origin = "https://oraculo-arcano.milkyjaetae.workers.dev";
   if (url.origin !== origin) return new Response("Forbidden", {status:403});
   try {
+   if (url.pathname === "/api/bridge/check" && request.method === "POST") {
+    const secret = (env as Env & {ORACULO_SHARED_SECRET?: string}).ORACULO_SHARED_SECRET;
+    if (!secret || secret.length < 32) return new Response("Unavailable",{status:503});
+    const supplied = request.headers.get("Authorization") || "";
+    const enc = new TextEncoder();
+    const a = new Uint8Array(await crypto.subtle.digest("SHA-256",enc.encode(supplied)));
+    const b = new Uint8Array(await crypto.subtle.digest("SHA-256",enc.encode("Bearer "+secret)));
+    let diff=0; for(let i=0;i<a.length;i++) diff |= a[i]^b[i];
+    return Response.json({connected:diff===0},{status:diff===0?200:401,headers:{"Cache-Control":"no-store"}});
+   }
    if (!env.GITHUB_CLIENT_ID || !env.GITHUB_CLIENT_SECRET) return new Response("Unavailable",{status:503});
    if (url.pathname === "/auth/login" && request.method === "GET") return handleGitHubLogin(request, env);
    if (url.pathname === "/auth/callback" && request.method === "GET") return await handleGitHubCallback(request, env);
