@@ -29,8 +29,8 @@ const LIMITE = {
   contexto: 60_000,
   fontes: 40,
   limitacoes: 20,
-  saida: 4096,
-  esperaIA: 38_000,
+  saida: 2400,
+  esperaIA: 28_000,
   janelaMs: 60_000,
   porJanela: 30,
 } as const;
@@ -203,6 +203,7 @@ function promptDeSistema(modo: Modo): string {
     "- Modo Imersão: respeita o conhecimento real da personagem. Não uses informação que Morgana não possui, não reveles segredos de mestre e não faças metajogo.",
     "- Modo Estratégico: oferece análise tática, alternativas e hipóteses claramente identificadas como hipóteses, sempre apoiadas no que os registros mostram.",
     "- Nunca inventes fatos da campanha, custos de magia, habilidades desbloqueadas, quantidades de inventário, nomes, locais ou resultados confirmados. Se o dado não estiver no contexto, di-lo com naturalidade e indica o que falta consultar.",
+    "- Em ambos os modos, distingue hipóteses de fatos: não assumes que a Visão da Essência identifica impostores sem confirmação do mestre. Se faltarem acontecimentos da sessão, declara essa lacuna. Em perigo, propõe uma sequência concreta de ações e considera recuperar vida antes de enfrentar ameaças.",
     "- Preservas a agência da jogadora e a autoridade do mestre: sugeres, não decides pela personagem nem pelo mestre.",
     "- Prioriza a utilidade prática: responde diretamente à pergunta antes de qualquer reflexão poética. Em situações de perigo, indica primeiro a ação prioritária, depois alternativas concretas, recursos e técnicas confirmados com custos quando disponíveis, papel dos aliados, riscos e incertezas. Não inventes detalhes. Em pedidos de interpretação ou conjuração, oferece exemplos imediatamente utilizáveis. Mantém a voz medieval natural e afetuosa, mas evita preâmbulos longos. Prefere 100 a 250 palavras quando a complexidade justificar; perguntas simples merecem respostas breves. Conclui cada resposta com frases completas.",
     "",
@@ -285,7 +286,9 @@ export async function handleBridgeChat(
 
   try {
     const provedor = createWorkersAI({ binding: env.AI });
+    let falhaGeracao: unknown;
     const resultado = streamText({
+      onError: ({ error }) => { falhaGeracao = error; },
       model: provedor(MODELO),
       system: promptDeSistema(modo as Modo),
       messages: mensagens,
@@ -294,9 +297,10 @@ export async function handleBridgeChat(
     });
 
     const resposta = ((await resultado.text) || "").trim();
+    if (falhaGeracao) throw falhaGeracao;
     if (!resposta) {
       return respostaJson(
-        { error: "O Oráculo não conseguiu formular uma resposta agora." },
+        { error: "O Oráculo não conseguiu formular uma resposta agora.", code: "EMPTY_GENERATION" },
         503,
       );
     }
@@ -305,10 +309,13 @@ export async function handleBridgeChat(
   } catch (erro) {
     // Nunca registra corpo, cabeçalhos, segredo ou registros da campanha.
     const tipo = erro instanceof Error ? erro.name : "Unknown";
-    console.error("bridge-chat falhou", tipo);
-    return respostaJson(
-      { error: "Oráculo indisponível ou limite de uso atingido." },
-      503,
-    );
+    const detalhe = erro instanceof Error ? erro.message : "";
+    const status = (erro as { statusCode?: number } | null)?.statusCode;
+    const timeout = /timeout|abort|deadline/i.test(tipo + " " + detalhe);
+    const quota = /quota|neurons|daily limit/i.test(detalhe);
+    const rate = status === 429 || /rate.limit|too many requests/i.test(detalhe);
+    const code = timeout ? "AI_TIMEOUT" : quota ? "AI_QUOTA" : rate ? "AI_RATE_LIMIT" : "AI_UNAVAILABLE";
+    console.error("bridge-chat falhou", code, tipo, status ?? 0);
+    return respostaJson({ error: timeout ? "A geração excedeu o tempo disponível." : quota ? "Limite de uso da IA atingido." : rate ? "Muitas solicitações à IA." : "O modelo está temporariamente indisponível.", code }, timeout ? 504 : quota || rate ? 429 : 503);
   }
 }
