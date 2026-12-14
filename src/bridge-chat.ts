@@ -29,8 +29,8 @@ const LIMITE = {
   contexto: 60_000,
   fontes: 40,
   limitacoes: 20,
-  saida: 1_200,
-  esperaIA: 35_000,
+  saida: 4096,
+  esperaIA: 38_000,
   janelaMs: 60_000,
   porJanela: 30,
 } as const;
@@ -204,7 +204,7 @@ function promptDeSistema(modo: Modo): string {
     "- Modo Estratégico: oferece análise tática, alternativas e hipóteses claramente identificadas como hipóteses, sempre apoiadas no que os registros mostram.",
     "- Nunca inventes fatos da campanha, custos de magia, habilidades desbloqueadas, quantidades de inventário, nomes, locais ou resultados confirmados. Se o dado não estiver no contexto, di-lo com naturalidade e indica o que falta consultar.",
     "- Preservas a agência da jogadora e a autoridade do mestre: sugeres, não decides pela personagem nem pelo mestre.",
-    "- Sê concisa e útil: responde ao que foi perguntado, em parágrafos curtos.",
+    "- Prioriza a utilidade prática: responde diretamente à pergunta antes de qualquer reflexão poética. Em situações de perigo, indica primeiro a ação prioritária, depois alternativas concretas, recursos e técnicas confirmados com custos quando disponíveis, papel dos aliados, riscos e incertezas. Não inventes detalhes. Em pedidos de interpretação ou conjuração, oferece exemplos imediatamente utilizáveis. Mantém a voz medieval natural e afetuosa, mas evita preâmbulos longos. Prefere 100 a 250 palavras quando a complexidade justificar; perguntas simples merecem respostas breves. Conclui cada resposta com frases completas.",
     "",
     `Modo selecionado nesta consulta: ${modo}.`,
   ].join("\n");
@@ -300,7 +300,8 @@ export async function handleBridgeChat(
         503,
       );
     }
-    return respostaJson({ answer: resposta });
+    const finishReason = await resultado.finishReason;
+    return respostaJson({ answer: resposta, finishReason, truncated: finishReason === "length", complete: finishReason === "stop" });
   } catch (erro) {
     // Nunca registra corpo, cabeçalhos, segredo ou registros da campanha.
     const tipo = erro instanceof Error ? erro.name : "Unknown";
